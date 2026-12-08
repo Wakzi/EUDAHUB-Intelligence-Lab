@@ -1,0 +1,124 @@
+name: Pipeline EUDAMED Datalake UDI Bulk Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      format:
+        description: Format to benchmark (both uses two independent runners)
+        type: choice
+        options: [both, json, csv]
+        default: both
+      threads:
+        description: DuckDB threads
+        type: number
+        default: 2
+      memory_limit:
+        description: DuckDB memory limit (e.g. 4GB)
+        type: string
+        default: 4GB
+      exact_keys:
+        description: Run additional exact distinct counts on recognized identifier fields
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Benchmark ${{ matrix.format }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        format: ${{ fromJSON(inputs.format == 'both' && '["json","csv"]' || (inputs.format == 'json' && '["json"]' || '["csv"]')) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install duckdb==1.4.4 requests==2.32.5 psutil==7.2.2
+      - name: Runner baseline
+        run: |
+          mkdir -p benchmark_artifacts
+          { df -h; free -h; nproc; python --version; python -m pip freeze; } | tee benchmark_artifacts/runner_baseline.txt
+      - name: Smoke test DuckDB and compressed input before bulk download
+        env:
+          FORMAT: ${{ matrix.format }}
+        run: |
+          python - <<'PYTHON'
+          import os, gzip
+          fmt = os.environ['FORMAT']
+          content = ('{"id":"001","label":"Æ","late":null}\n{"id":"002","label":"","late":5}\n'
+                     if fmt == 'json' else 'id,label,late\n001,"Æ",\n002,"",5\n')
+          with gzip.open('smoke.' + fmt + '.gz', 'wt', encoding='utf-8') as f:
+              f.write(content)
+          PYTHON
+          set -o pipefail
+          python -u pipeline_eudamed_datalake_udi_bulk_test.py \
+            --format "$FORMAT" --local-file "smoke.$FORMAT.gz" \
+            --work smoke_work --output smoke_reports --exact-keys \
+            2>&1 | tee benchmark_artifacts/smoke_test.log
+          python - <<'PYTHON'
+          import json
+          s = json.load(open('smoke_reports/stats.json'))
+          p = json.load(open('smoke_reports/column_profile.json'))
+          assert s['database_records'] == 2 and s['database_column_count'] == 3
+          assert p['label']['empty_string_rows'] == 1 and p['late']['null_rows'] == 1
+          PYTHON
+          rm -rf smoke_reports smoke_work "smoke.$FORMAT.gz"
+      - name: Run benchmark
+        timeout-minutes: 330
+        env:
+          FORMAT: ${{ matrix.format }}
+          THREADS: ${{ inputs.threads }}
+          MEMORY_LIMIT: ${{ inputs.memory_limit }}
+          EXACT_KEYS: ${{ inputs.exact_keys }}
+        shell: bash
+        run: |
+          set -o pipefail
+          extra=()
+          if [[ "$EXACT_KEYS" == "true" ]]; then extra+=(--exact-keys); fi
+          python -u pipeline_eudamed_datalake_udi_bulk_test.py \
+            --format "$FORMAT" --threads "$THREADS" --memory-limit "$MEMORY_LIMIT" \
+            --work benchmark_work --output benchmark_artifacts "${extra[@]}" \
+            2>&1 | tee benchmark_artifacts/benchmark.log
+      - name: Upload benchmark reports (no source or database)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: udi-bulk-benchmark-${{ matrix.format }}
+          path: benchmark_artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+  compare:
+    name: Compare benchmark results
+    needs: benchmark
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download available benchmark reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: udi-bulk-benchmark-*
+          path: benchmark_inputs
+      - name: Generate combined statistics and unique columns
+        if: always()
+        run: |
+          python pipeline_eudamed_datalake_udi_bulk_test.py --compare benchmark_inputs --output benchmark_comparison
+      - name: Upload comparison report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: udi-bulk-comparison
+          path: benchmark_comparison/
+          if-no-files-found: warn
+          retention-days: 14
